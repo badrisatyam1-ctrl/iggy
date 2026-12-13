@@ -38,6 +38,7 @@ use journal::superblock::{PingPongSuperblock, SuperblockStore};
 use message_bus::MessageBus;
 use server_common::Message;
 use server_common::diagnostics::PARTITION_REFUSED_MARKER;
+use server_common::disk_io::DiskIo;
 use server_common::send_messages::{ChecksumMode, convert_request_message, encrypt_batch_request};
 use server_common::sharding::{IggyNamespace, LocalIdx, ShardId};
 use std::cell::Cell;
@@ -1356,6 +1357,18 @@ where
         self.namespace_to_local.borrow().get(namespace).copied()
     }
 
+    /// Infallible mount for the simulator and fixtures, which start without
+    /// a recovered direct-mode floor. Server mounts use [`Self::try_insert`].
+    #[doc(hidden)]
+    #[expect(
+        clippy::expect_used,
+        reason = "only fixtures and the simulator use this entry point"
+    )]
+    pub fn insert(&self, namespace: IggyNamespace, partition: IggyPartition<B, SB>) -> LocalIdx {
+        self.try_insert(namespace, partition)
+            .expect("a simulated partition has no direct repair floor")
+    }
+
     /// Insert a new partition and return its slot: the last vacant slot
     /// freed, otherwise a new one at the end. A namespace that is already
     /// here leaves first, through [`Self::remove`].
@@ -1386,11 +1399,24 @@ where
                   the simulator's workload calls. The partitions are boxed, so a push that moves \
                   the array moves no partition"
     )]
-    pub fn insert(
+    pub fn try_insert(
         &self,
         namespace: IggyNamespace,
         mut partition: IggyPartition<B, SB>,
-    ) -> LocalIdx {
+    ) -> Result<LocalIdx, IggyError> {
+        partition.set_disk_io(self.config.disk_io);
+        if let Some(budget) = &self.repair_rings {
+            partition
+                .log
+                .journal()
+                .inner
+                .attach_ring_budget(Rc::clone(budget), namespace)?;
+        }
+        if partition.disk_io() == DiskIo::Direct
+            && let Some(cache) = self.read_cache()
+        {
+            partition.log.set_read_cache(cache);
+        }
         if self.contains(&namespace) {
             drop(self.remove(&namespace));
         }
@@ -1409,13 +1435,6 @@ where
         }
         if let Some(remote) = self.remote_segments_for(&partition) {
             partition.set_remote_segments(remote);
-        }
-        if let Some(budget) = &self.repair_rings {
-            partition
-                .log
-                .journal()
-                .inner
-                .attach_ring_budget(Rc::clone(budget), namespace);
         }
         self.stop_awaiting_load(&namespace);
         self.install_loopback_notifier(namespace, &partition);
@@ -1452,7 +1471,7 @@ where
             .namespace_to_local
             .borrow_mut()
             .insert(namespace, local_idx);
-        local_idx
+        Ok(local_idx)
     }
 
     /// Counts `namespace` as a partition that this shard waits to load,

@@ -1793,7 +1793,7 @@ async fn reconcile_target(
         return Convergence::Pending;
     }
 
-    build_target(ctx, dates, ns, epoch, now, counters).await
+    Box::pin(build_target(ctx, dates, ns, epoch, now, counters)).await
 }
 
 /// Checks a namespace whose partition is in the map: re-drive the teardown

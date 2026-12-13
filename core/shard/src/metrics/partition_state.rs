@@ -15,10 +15,35 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::{FrameDropMetrics, ShardMetrics};
+use super::{FrameDropMetrics, PollWindowLabel, ShardMetrics};
+use server_common::sharding::IggyNamespace;
 use std::time::Duration;
 
 impl ShardMetrics {
+    pub(crate) fn record_poll_window(
+        &self,
+        namespace: IggyNamespace,
+        window: &partitions::PollWindowMetrics,
+    ) {
+        let label = PollWindowLabel::from(namespace);
+        let _: i64 = self
+            .partition_poll_window_offsets
+            .get_or_create(&label)
+            .set(i64::try_from(window.offsets).unwrap_or(i64::MAX));
+        let _: i64 = self
+            .partition_poll_window_bytes
+            .get_or_create(&label)
+            .set(i64::try_from(window.bytes).unwrap_or(i64::MAX));
+        let _: u64 = self.polls_below_window.inc_by(window.below_floor);
+        let _: u64 = self.poll_window_read_bytes.inc_by(window.served_bytes);
+    }
+
+    pub(crate) fn forget_poll_window(&self, namespace: IggyNamespace) {
+        let label = PollWindowLabel::from(namespace);
+        let _: bool = self.partition_poll_window_offsets.remove(&label);
+        let _: bool = self.partition_poll_window_bytes.remove(&label);
+    }
+
     /// Increment `frame_drops_total{variant, reason}` by 1.
     ///
     /// Callers should pass label constants from [`frame_drop_variant`](super::frame_drop_variant)

@@ -89,6 +89,27 @@ pub(crate) struct ConsumerOffsetKindLabel {
     pub kind: &'static str,
 }
 
+#[derive(Clone, Debug, Hash, Eq, PartialEq, EncodeLabelSet)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "field names are Prometheus labels identifying numeric IDs"
+)]
+struct PollWindowLabel {
+    stream_id: u64,
+    topic_id: u64,
+    partition_id: u64,
+}
+
+impl From<IggyNamespace> for PollWindowLabel {
+    fn from(namespace: IggyNamespace) -> Self {
+        Self {
+            stream_id: namespace.stream_id() as u64,
+            topic_id: namespace.topic_id() as u64,
+            partition_id: namespace.partition_id() as u64,
+        }
+    }
+}
+
 impl ConsumerOffsetKindLabel {
     /// The label of each consumer kind, in [`ConsumerKind::ALL`] order.
     fn all() -> [Self; ConsumerKind::COUNT] {
@@ -577,6 +598,12 @@ impl DeferredPollMetrics {
 #[derive(Clone)]
 pub struct ShardMetrics {
     placement: Arc<crate::coordinator::ShardPlacement>,
+    direct_append_bytes_in_flight: Gauge,
+    direct_extents: Counter,
+    direct_bytes: Counter,
+    direct_rewrites: Counter,
+    direct_padding: Counter,
+    direct_cached_pages: Counter,
     partition_io_capacity: Gauge,
     partition_io_bytes_max: Gauge,
     partition_io_active_jobs: Gauge,
@@ -610,6 +637,10 @@ pub struct ShardMetrics {
     partition_journal_resident_bytes: Gauge,
     partition_journal_command_bytes: Gauge,
     partition_repair_ring_floor_bytes: Gauge,
+    partition_poll_window_offsets: Family<PollWindowLabel, Gauge>,
+    partition_poll_window_bytes: Family<PollWindowLabel, Gauge>,
+    polls_below_window: Counter,
+    poll_window_read_bytes: Counter,
     partition_repair_ring_bodies_released: Counter,
     partition_repair_ring_entries_dropped: Counter,
     partition_journal_relief_bytes: Gauge,
@@ -777,6 +808,19 @@ pub struct ShardMetrics {
     /// Blocks and objects that left the read cache because their partition
     /// was over its limit.
     remote_read_limit_evictions_total: Counter,
+    local_read_block_hits_total: Counter,
+    local_read_block_misses_total: Counter,
+    local_read_block_evictions_total: Counter,
+    remote_read_block_evictions_total: Counter,
+    local_read_ahead_hits_total: Counter,
+    read_ahead_unread_evictions_total: Counter,
+    poll_cache_hit_bytes_total: Counter,
+    poll_ahead_hit_bytes_total: Counter,
+    poll_device_read_bytes_total: Counter,
+    poll_bypass_read_bytes_total: Counter,
+    local_read_demand_bytes_in_flight: Gauge,
+    local_read_ahead_bytes_in_flight: Gauge,
+    read_cache_block_bytes_in_flight: Gauge,
     /// 1 while this node passes the store identity check of tiered storage.
     /// Both object store gauges hold for the whole node, so every shard
     /// exports the same ones, see [`Self::share_object_store_gauges`].
@@ -910,6 +954,12 @@ impl ShardMetrics {
             labelled_series(ConsumerOffsetKindLabel::all());
         Self {
             placement,
+            direct_append_bytes_in_flight: Gauge::default(),
+            direct_extents: Counter::default(),
+            direct_bytes: Counter::default(),
+            direct_rewrites: Counter::default(),
+            direct_padding: Counter::default(),
+            direct_cached_pages: Counter::default(),
             partition_io_capacity: Gauge::default(),
             partition_io_bytes_max: Gauge::default(),
             partition_io_active_jobs: Gauge::default(),
@@ -939,6 +989,10 @@ impl ShardMetrics {
             partition_journal_resident_bytes: Gauge::default(),
             partition_journal_command_bytes: Gauge::default(),
             partition_repair_ring_floor_bytes: Gauge::default(),
+            partition_poll_window_offsets: Family::default(),
+            partition_poll_window_bytes: Family::default(),
+            polls_below_window: Counter::default(),
+            poll_window_read_bytes: Counter::default(),
             partition_repair_ring_bodies_released: Counter::default(),
             partition_repair_ring_entries_dropped: Counter::default(),
             partition_journal_relief_bytes: Gauge::default(),
@@ -1067,6 +1121,19 @@ impl ShardMetrics {
             remote_read_fresh_releases_total: Counter::default(),
             remote_read_carried_bytes_total: Counter::default(),
             remote_read_limit_evictions_total: Counter::default(),
+            local_read_block_hits_total: Counter::default(),
+            local_read_block_misses_total: Counter::default(),
+            local_read_block_evictions_total: Counter::default(),
+            remote_read_block_evictions_total: Counter::default(),
+            local_read_ahead_hits_total: Counter::default(),
+            read_ahead_unread_evictions_total: Counter::default(),
+            poll_cache_hit_bytes_total: Counter::default(),
+            poll_ahead_hit_bytes_total: Counter::default(),
+            poll_device_read_bytes_total: Counter::default(),
+            poll_bypass_read_bytes_total: Counter::default(),
+            local_read_demand_bytes_in_flight: Gauge::default(),
+            local_read_ahead_bytes_in_flight: Gauge::default(),
+            read_cache_block_bytes_in_flight: Gauge::default(),
             object_store_identity_verified: Gauge::default(),
             object_store_unreachable: Gauge::default(),
             tier_store: TierStoreCounters::default(),

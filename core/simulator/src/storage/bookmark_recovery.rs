@@ -198,11 +198,7 @@ impl BookmarkStorageHarness {
     /// Poll `Next` for the consumer and group, checking actual offsets and payloads.
     /// This executes and completes real polls with automatic offset commits disabled;
     /// it consumes the partition because completing polls can update live tracking.
-    async fn poll_next_and_assert_messages(
-        &self,
-        partition: TestPartition,
-        expected_offsets: &[u64],
-    ) {
+    fn poll_next_and_assert_messages(&self, partition: TestPartition, expected_offsets: &[u64]) {
         let partitions = IggyPartitions::new(ShardId::new(0), partition_config());
         partitions.insert(self.namespace, partition);
         for consumer in consumers() {
@@ -215,7 +211,7 @@ impl BookmarkStorageHarness {
                 .unwrap();
             assert!(!plan.needs_off_pump_io());
             let completion = partitions
-                .complete_poll(&self.namespace, plan.execute().await)
+                .complete_poll(&self.namespace, plan.execute_resident())
                 .unwrap();
             assert!(completion.replication.is_none());
             let actual_offsets: Vec<_> = completion
@@ -388,6 +384,7 @@ fn partition_config() -> PartitionsConfig {
     PartitionsConfig {
         messages_required_to_save: 100,
         size_of_messages_required_to_save: IggyByteSize::from(1024 * 1024),
+        disk_io: server_common::disk_io::DiskIo::Buffered,
         validate_checksum: true,
         segment_size: IggyByteSize::from(1024 * 1024),
         preallocate_segments: false,
@@ -412,9 +409,7 @@ fn given_stored_progress_when_power_is_lost_should_recover_both_consumer_bookmar
             assert_bookmarks(&recovered);
             harness.install_group_owner(&mut recovered).await;
             // Bookmark 2 means the first three messages were already consumed.
-            harness
-                .poll_next_and_assert_messages(recovered, &[3, 4])
-                .await;
+            harness.poll_next_and_assert_messages(recovered, &[3, 4]);
         }
     });
 }
@@ -441,9 +436,7 @@ fn given_stored_progress_when_history_is_lost_should_poll_new_history_from_its_s
                 Some(STORED_OFFSET)
             );
             harness.install_group_owner(&mut recovered).await;
-            harness
-                .poll_next_and_assert_messages(recovered, &[0, 1, 2, 3, 4])
-                .await;
+            harness.poll_next_and_assert_messages(recovered, &[0, 1, 2, 3, 4]);
         }
     });
 }
@@ -463,9 +456,7 @@ fn given_bookmarks_removed_at_recovery_when_power_is_lost_again_should_not_resto
             let mut recovered = harness.recover_partition(FRESH_MESSAGE_COUNT).await;
 
             harness.install_group_owner(&mut recovered).await;
-            harness
-                .poll_next_and_assert_messages(recovered, &[0, 1, 2, 3, 4])
-                .await;
+            harness.poll_next_and_assert_messages(recovered, &[0, 1, 2, 3, 4]);
         }
     });
 }

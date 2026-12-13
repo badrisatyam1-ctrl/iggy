@@ -1183,6 +1183,7 @@ where
         Some(PartitionReadReply::Poll {
             context,
             fragments,
+            empty_permit,
             current_offset,
             encryptor,
             ..
@@ -1192,7 +1193,7 @@ where
             partition_id,
             current_offset,
             context,
-            fragments,
+            (fragments, empty_permit),
             encryptor.as_deref(),
         ),
         Some(PartitionReadReply::Rejected(error)) => Err(error),
@@ -1300,6 +1301,7 @@ where
         Some(PartitionReadReply::Poll {
             context,
             fragments,
+            empty_permit,
             current_offset,
             encryptor,
             ..
@@ -1309,7 +1311,7 @@ where
             partition_id,
             current_offset,
             context,
-            fragments,
+            (fragments, empty_permit),
             encryptor.as_deref(),
         )
         .map_err(|error| {

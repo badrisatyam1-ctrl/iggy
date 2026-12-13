@@ -24,9 +24,56 @@ use super::*;
 use iggy_binary_protocol::{Command, Operation};
 use journal::DurableAppend;
 use journal::partition_journal::{PARTITION_WAL_CAPACITY_MAX, PREPARE_BYTES_MAX, record_length};
+use server_common::disk_io::{DataFile, DiskIo, direct_test_supported};
 use server_common::sharding::IggyNamespace;
 use server_common::{Message, iobuf::Owned};
 use tempfile::tempdir;
+
+#[compio::test]
+async fn given_cached_partition_logs_when_switching_to_direct_should_recover_then_evict_both() {
+    let partition = tempdir().unwrap();
+    if !direct_test_supported(partition.path()).await {
+        return;
+    }
+    let directory = partition.path().join("prepares-7");
+    let (writer, _) = PartitionPersistence::open(&directory, 42, 7).await.unwrap();
+    let first = prepare(1, 0);
+    let second = command(2, first.header().checksum);
+    write(&writer, &[(&first, false), (&second, false)]).await;
+    drop(writer);
+
+    let paths = [
+        directory.join("prepares-0.wal"),
+        directory
+            .join(STATE_MACHINE_LOG_DIRECTORY)
+            .join("prepares-0.wal"),
+    ];
+    let commands = DataFile::open(&paths[1], DiskIo::Buffered).await.unwrap();
+    assert!(commands.cached_pages().unwrap() > 0);
+    drop(commands);
+    let (writer, recovered) = PartitionPersistence::open_with_storage(
+        &directory,
+        42,
+        7,
+        crate::WalStorage::new(DiskIo::Direct),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ops(&recovered), [1, 2]);
+    assert_eq!(recovered[0].as_slice(), first.as_slice());
+    assert_eq!(recovered[1].as_slice(), second.as_slice());
+    let third = prepare(3, second.header().checksum);
+    let fourth = command(4, third.header().checksum);
+    write(&writer, &[(&third, true), (&fourth, true)]).await;
+    writer.drain().await.unwrap();
+    for path in paths {
+        let file = DataFile::open(&path, DiskIo::Direct).await.unwrap();
+        assert_eq!(file.cached_pages().unwrap(), 0, "{}", path.display());
+    }
+    drop(writer);
+    let (_, recovered) = PartitionPersistence::open(&directory, 42, 7).await.unwrap();
+    assert_eq!(ops(&recovered), [1, 2, 3, 4]);
+}
 
 #[compio::test]
 async fn completion_is_generation_scoped_and_buffered_work_does_not_ack_durability() {

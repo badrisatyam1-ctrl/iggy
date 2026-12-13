@@ -25,6 +25,7 @@ use journal::partition_journal::SegmentBodies;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::Message;
+use server_common::disk_io::DiskIo;
 use server_common::send_messages::{PrepareBatch, decode_prepare_batch};
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -34,6 +35,17 @@ where
     B: MessageBus,
     SB: SuperblockStore,
 {
+    /// Set before replaying a checkpoint or admitting a prepare.
+    pub fn set_disk_io(&mut self, mode: DiskIo) {
+        self.log.journal().inner.set_disk_io(mode);
+    }
+
+    /// The local mode for the segment bodies and partition WAL.
+    #[must_use]
+    pub const fn disk_io(&self) -> DiskIo {
+        self.log.journal().inner.disk_io()
+    }
+
     /// In-flight journal repair:
     /// set when the recovery handshake finds this replica behind the group's
     /// commit frontier, cleared when `RepairDone` completes the walk.

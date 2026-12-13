@@ -20,6 +20,7 @@ use futures::future::LocalBoxFuture;
 use journal::durable_storage::{
     DiskStorage, DurableFile, DurableStorage, OpenMode, RegularFiles, StorageEntry,
 };
+use server_common::disk_io::{DataFile, DiskIo};
 use server_common::iobuf::{Frozen, Owned};
 use std::io;
 use std::ops::Range;
@@ -28,30 +29,51 @@ use std::rc::Rc;
 
 /// The storage under a partition WAL. A partition names one storage type, so
 /// the simulator injects its filesystem model behind a trait object.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub enum WalStorage {
     /// The local filesystem, through [`DiskStorage`].
-    #[default]
-    Disk,
+    Disk(DiskStorage),
     /// A storage injected behind [`InjectedStorage`].
     Injected(Rc<dyn InjectedStorage>),
+}
+
+impl WalStorage {
+    /// Select the data-file mode on the local filesystem.
+    #[must_use]
+    pub const fn new(disk_io: DiskIo) -> Self {
+        Self::Disk(DiskStorage::new(disk_io))
+    }
+}
+
+impl Default for WalStorage {
+    fn default() -> Self {
+        Self::new(DiskIo::Buffered)
+    }
 }
 
 /// A file opened through a [`WalStorage`].
 pub enum WalFile {
     /// A file of the local filesystem.
-    Disk(File),
+    Disk(DataFile),
     /// A file of an injected storage.
     Injected(Box<dyn InjectedFile>),
 }
 
 /// [`DurableStorage`] as a trait object.
 pub trait InjectedStorage {
+    /// Buffered handles for a mode change on the same simulated filesystem.
+    fn buffered_recovery(&self) -> Option<Rc<dyn InjectedStorage>>;
     /// # Errors
     /// As [`DurableStorage::writer_identity`].
     fn writer_identity(&self, path: &Path) -> io::Result<Option<PathBuf>>;
     /// [`DurableStorage::open`], boxed.
     fn open<'a>(
+        &'a self,
+        path: &'a Path,
+        mode: OpenMode,
+    ) -> LocalBoxFuture<'a, io::Result<Box<dyn InjectedFile>>>;
+    /// [`DurableStorage::open_data`], boxed.
+    fn open_data<'a>(
         &'a self,
         path: &'a Path,
         mode: OpenMode,
@@ -89,6 +111,14 @@ pub trait InjectedStorage {
 
 /// [`DurableFile`] as a trait object.
 pub trait InjectedFile {
+    /// Whether this file requires aligned requests.
+    fn is_direct(&self) -> bool;
+    /// # Errors
+    /// As [`DurableFile::cached_pages`].
+    fn cached_pages(&self) -> io::Result<u64>;
+    /// # Errors
+    /// As [`DurableFile::evict_after_sync`].
+    fn evict_after_sync(&self) -> io::Result<()>;
     /// [`DurableFile::preallocate`], boxed.
     fn preallocate<'a>(&'a self, path: &'a Path, length: u64) -> LocalBoxFuture<'a, u64>;
     /// [`DurableFile::read`], boxed.
@@ -137,16 +167,32 @@ pub trait InjectedFile {
 impl DurableStorage for WalStorage {
     type File = WalFile;
 
+    fn buffered_recovery(&self) -> Option<Self> {
+        match self {
+            Self::Disk(storage) => DurableStorage::buffered_recovery(storage).map(Self::Disk),
+            Self::Injected(storage) => storage.buffered_recovery().map(Self::Injected),
+        }
+    }
+
+    async fn open_data(&self, path: &Path, mode: OpenMode) -> io::Result<WalFile> {
+        match self {
+            Self::Disk(storage) => DurableStorage::open_data(storage, path, mode)
+                .await
+                .map(WalFile::Disk),
+            Self::Injected(storage) => storage.open_data(path, mode).await.map(WalFile::Injected),
+        }
+    }
+
     fn writer_identity(&self, path: &Path) -> io::Result<Option<PathBuf>> {
         match self {
-            Self::Disk => DurableStorage::writer_identity(&DiskStorage, path),
+            Self::Disk(storage) => DurableStorage::writer_identity(storage, path),
             Self::Injected(storage) => storage.writer_identity(path),
         }
     }
 
     async fn open(&self, path: &Path, mode: OpenMode) -> io::Result<WalFile> {
         match self {
-            Self::Disk => DurableStorage::open(&DiskStorage, path, mode)
+            Self::Disk(storage) => DurableStorage::open(storage, path, mode)
                 .await
                 .map(WalFile::Disk),
             Self::Injected(storage) => storage.open(path, mode).await.map(WalFile::Injected),
@@ -155,76 +201,103 @@ impl DurableStorage for WalStorage {
 
     async fn create_directories(&self, path: &Path) -> io::Result<()> {
         match self {
-            Self::Disk => DurableStorage::create_directories(&DiskStorage, path).await,
+            Self::Disk(storage) => DurableStorage::create_directories(storage, path).await,
             Self::Injected(storage) => storage.create_directories(path).await,
         }
     }
 
     async fn sync_directory(&self, path: &Path) -> io::Result<()> {
         match self {
-            Self::Disk => DurableStorage::sync_directory(&DiskStorage, path).await,
+            Self::Disk(storage) => DurableStorage::sync_directory(storage, path).await,
             Self::Injected(storage) => storage.sync_directory(path).await,
         }
     }
 
     async fn rename(&self, source: &Path, target: &Path) -> io::Result<()> {
         match self {
-            Self::Disk => DurableStorage::rename(&DiskStorage, source, target).await,
+            Self::Disk(storage) => DurableStorage::rename(storage, source, target).await,
             Self::Injected(storage) => storage.rename(source, target).await,
         }
     }
 
     async fn remove_file(&self, path: &Path) -> io::Result<()> {
         match self {
-            Self::Disk => DurableStorage::remove_file(&DiskStorage, path).await,
+            Self::Disk(storage) => DurableStorage::remove_file(storage, path).await,
             Self::Injected(storage) => storage.remove_file(path).await,
         }
     }
 
     async fn hard_link(&self, source: &Path, target: &Path) -> io::Result<()> {
         match self {
-            Self::Disk => DurableStorage::hard_link(&DiskStorage, source, target).await,
+            Self::Disk(storage) => DurableStorage::hard_link(storage, source, target).await,
             Self::Injected(storage) => storage.hard_link(source, target).await,
         }
     }
 
     async fn exists(&self, path: &Path) -> io::Result<bool> {
         match self {
-            Self::Disk => DurableStorage::exists(&DiskStorage, path).await,
+            Self::Disk(storage) => DurableStorage::exists(storage, path).await,
             Self::Injected(storage) => storage.exists(path).await,
         }
     }
 
     async fn exists_following_links(&self, path: &Path) -> io::Result<bool> {
         match self {
-            Self::Disk => DurableStorage::exists_following_links(&DiskStorage, path).await,
+            Self::Disk(storage) => DurableStorage::exists_following_links(storage, path).await,
             Self::Injected(storage) => storage.exists_following_links(path).await,
         }
     }
 
     async fn entries(&self, path: &Path) -> io::Result<Vec<StorageEntry>> {
         match self {
-            Self::Disk => DurableStorage::entries(&DiskStorage, path).await,
+            Self::Disk(storage) => DurableStorage::entries(storage, path).await,
             Self::Injected(storage) => storage.entries(path).await,
         }
     }
 
     async fn regular_files(&self, path: &Path) -> io::Result<RegularFiles> {
         match self {
-            Self::Disk => DurableStorage::regular_files(&DiskStorage, path).await,
+            Self::Disk(storage) => DurableStorage::regular_files(storage, path).await,
             Self::Injected(storage) => storage.regular_files(path).await,
         }
     }
 
     async fn remove_tree(&self, path: &Path) -> io::Result<()> {
         match self {
-            Self::Disk => DurableStorage::remove_tree(&DiskStorage, path).await,
+            Self::Disk(storage) => DurableStorage::remove_tree(storage, path).await,
             Self::Injected(storage) => storage.remove_tree(path).await,
         }
     }
 }
 
 impl DurableFile for WalFile {
+    fn evict_after_sync(&self) -> io::Result<()> {
+        match self {
+            Self::Disk(file) => DurableFile::evict_after_sync(file),
+            Self::Injected(file) => file.evict_after_sync(),
+        }
+    }
+
+    fn cached_pages(&self) -> io::Result<u64> {
+        match self {
+            Self::Disk(file) => DurableFile::cached_pages(file),
+            Self::Injected(file) => file.cached_pages(),
+        }
+    }
+
+    fn is_direct(&self) -> bool {
+        match self {
+            Self::Disk(file) => DurableFile::is_direct(file),
+            Self::Injected(file) => file.is_direct(),
+        }
+    }
+
+    fn read_ahead(&self, range: Range<u64>) {
+        if let Self::Disk(file) = self {
+            DurableFile::read_ahead(file, range);
+        }
+    }
+
     async fn preallocate(&self, path: &Path, length: u64) -> u64 {
         match self {
             Self::Disk(file) => DurableFile::preallocate(file, path, length).await,
@@ -327,7 +400,7 @@ impl DurableFile for WalFile {
 
 impl From<File> for WalFile {
     fn from(file: File) -> Self {
-        Self::Disk(file)
+        Self::Disk(DataFile::Buffered(file))
     }
 }
 
@@ -336,17 +409,22 @@ impl TryFrom<WalFile> for File {
 
     fn try_from(file: WalFile) -> Result<Self, WalFile> {
         match file {
-            WalFile::Disk(file) => Ok(file),
-            injected @ WalFile::Injected(_) => Err(injected),
+            WalFile::Disk(DataFile::Buffered(file)) => Ok(file),
+            other @ (WalFile::Injected(_) | WalFile::Disk(DataFile::Direct(_))) => Err(other),
         }
     }
 }
 
 impl<S> InjectedStorage for S
 where
-    S: DurableStorage,
+    S: DurableStorage + 'static,
     S::File: 'static,
 {
+    fn buffered_recovery(&self) -> Option<Rc<dyn InjectedStorage>> {
+        DurableStorage::buffered_recovery(self)
+            .map(|storage| Rc::new(storage) as Rc<dyn InjectedStorage>)
+    }
+
     fn writer_identity(&self, path: &Path) -> io::Result<Option<PathBuf>> {
         DurableStorage::writer_identity(self, path)
     }
@@ -358,6 +436,17 @@ where
     ) -> LocalBoxFuture<'a, io::Result<Box<dyn InjectedFile>>> {
         Box::pin(async move {
             let file = DurableStorage::open(self, path, mode).await?;
+            Ok(Box::new(file) as Box<dyn InjectedFile>)
+        })
+    }
+
+    fn open_data<'a>(
+        &'a self,
+        path: &'a Path,
+        mode: OpenMode,
+    ) -> LocalBoxFuture<'a, io::Result<Box<dyn InjectedFile>>> {
+        Box::pin(async move {
+            let file = DurableStorage::open_data(self, path, mode).await?;
             Ok(Box::new(file) as Box<dyn InjectedFile>)
         })
     }
@@ -415,6 +504,18 @@ where
 }
 
 impl<F: DurableFile> InjectedFile for F {
+    fn cached_pages(&self) -> io::Result<u64> {
+        DurableFile::cached_pages(self)
+    }
+
+    fn evict_after_sync(&self) -> io::Result<()> {
+        DurableFile::evict_after_sync(self)
+    }
+
+    fn is_direct(&self) -> bool {
+        DurableFile::is_direct(self)
+    }
+
     fn preallocate<'a>(&'a self, path: &'a Path, length: u64) -> LocalBoxFuture<'a, u64> {
         Box::pin(DurableFile::preallocate(self, path, length))
     }

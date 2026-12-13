@@ -35,6 +35,31 @@ use iggy_object_store::{
 use crate::RemoteSegments;
 use crate::placed_read::REWRITE_YIELD_BYTES;
 
+mod local;
+
+#[compio::test]
+async fn a_mixed_remote_read_reserves_its_hits_without_blocking_complete_hits() {
+    let store = Store::holding(OBJECT_LEN);
+    let cache = ReadCache::with_demand_limit(settings(CACHE_BYTES, 0), 2 * BLOCK);
+    let remote = RemoteSegments::new(store.clone(), layout()).with_cache(Rc::new(Silent), &cache);
+    read(&remote, 0..1).await.unwrap();
+
+    let open = store.close();
+    let mut mixed = Box::pin(read(&remote, BLOCK - 1..BLOCK + 1));
+    assert!(futures::poll!(mixed.as_mut()).is_pending());
+    assert_eq!(cache.take_metrics().block_bytes_in_flight, 2 * BLOCK);
+    assert_eq!(read(&remote, 0..1).now_or_never(), Some(Ok(expected(0..1))));
+    assert_eq!(cache.take_metrics().block_bytes_in_flight, 2 * BLOCK);
+    let mut miss = Box::pin(read(&remote, 2 * BLOCK..2 * BLOCK + 1));
+    assert!(futures::poll!(miss.as_mut()).is_pending());
+    assert_eq!(cache.fetching.borrow().len(), 1);
+    drop(miss);
+    drop(mixed);
+    assert_eq!(cache.take_metrics().block_bytes_in_flight, 0);
+    open.send(()).unwrap();
+    settle().await;
+}
+
 const BLOCK_LEN: usize = 256 * 1024;
 const BLOCK: u64 = BLOCK_LEN as u64;
 /// Five whole blocks and a short one.
@@ -345,7 +370,7 @@ async fn read_on(
             source,
             range.start,
             len,
-            Some(next),
+            Some(NextSegment::Remote(remote, next)),
             None,
             &PartitionReadSettings::SHARD,
         )
@@ -2058,8 +2083,12 @@ async fn given_a_partition_that_left_the_shard_when_its_poll_reads_on_after_its_
         .await
         .unwrap();
 
+    let uncached = RemoteSegments::new(store.clone(), layout());
+    let log = source();
+    let waiting = uncached.read(&log, 0, 1, None, None, &settings);
     left.set();
     remote.forget_reader(source().key.prefix);
+    assert!(matches!(waiting.await, Err(DiskFault::Retryable)));
     let under = PartitionReadSettings {
         limit: Some(BLOCK_LEN),
         ..settings.clone()

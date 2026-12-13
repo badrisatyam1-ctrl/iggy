@@ -23,10 +23,10 @@
 
 use super::*;
 use compio::fs::File;
-use compio::io::AsyncWriteAtExt;
 use iggy_binary_protocol::Operation;
 use iggy_binary_protocol::batch::BatchHeader;
 use iggy_binary_protocol::placement::{PLACED_BATCH_SIZE, PlacedBatch, Placement};
+use server_common::disk_io::DataFile;
 use std::cell::RefCell;
 use std::rc::Rc;
 use tempfile::tempdir;
@@ -41,6 +41,7 @@ use server_common::fs_utils::supports_preallocation;
 use std::os::unix::fs::MetadataExt;
 
 mod aged_segments;
+mod direct;
 mod frontier_slots;
 mod linked_gaps;
 mod owned_segments;
@@ -48,6 +49,18 @@ mod placed_segments;
 mod references;
 mod reopen;
 mod segment_durability;
+
+// Exercise the real-file recovery suites with the same mode as the server.
+fn test_storage() -> DiskStorage {
+    std::env::var("IGGY_PARTITION_DISK_IO").map_or_else(
+        |_| DiskStorage::default(),
+        |value| DiskStorage::new(value.parse().unwrap()),
+    )
+}
+
+async fn open_test_wal(directory: &Path) -> io::Result<PartitionPrepareJournal> {
+    PartitionPrepareJournal::open_with_storage(directory, 42, 7, test_storage()).await
+}
 
 async fn write_segment(
     partition: &Path,
@@ -57,12 +70,18 @@ async fn write_segment(
 ) -> SegmentReference {
     let body = &prepare.as_slice()[size_of::<PrepareHeader>()..];
     let path = partition.join(format!("{start_offset:020}.log"));
-    let mut file = DiskStorage.open(&path, OpenMode::Create).await.unwrap();
+    let mut file = DiskStorage::default()
+        .open(&path, OpenMode::Create)
+        .await
+        .unwrap();
     DurableFile::write(&mut file, 0, body.to_vec())
         .await
         .unwrap();
     DurableFile::sync(&file).await.unwrap();
-    DiskStorage.sync_directory(partition).await.unwrap();
+    DiskStorage::default()
+        .sync_directory(partition)
+        .await
+        .unwrap();
     SegmentReference {
         generation,
         start_offset,
@@ -151,13 +170,13 @@ impl DurableStorage for FaultyStorage {
     type File = SampledFile;
 
     fn writer_identity(&self, path: &Path) -> io::Result<Option<PathBuf>> {
-        DiskStorage.writer_identity(path)
+        DiskStorage::default().writer_identity(path)
     }
 
     async fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Self::File> {
         self.injected_fault(path)?;
         Ok(SampledFile {
-            file: DiskStorage.open(path, mode).await?,
+            file: DiskStorage::default().open(path, mode).await?,
             path: path.to_path_buf(),
             file_steps: Rc::clone(&self.file_steps),
             body_writes: self.body_writes.clone(),
@@ -165,11 +184,11 @@ impl DurableStorage for FaultyStorage {
     }
 
     async fn create_directories(&self, path: &Path) -> io::Result<()> {
-        DiskStorage.create_directories(path).await
+        DiskStorage::default().create_directories(path).await
     }
 
     async fn sync_directory(&self, path: &Path) -> io::Result<()> {
-        DiskStorage.sync_directory(path).await?;
+        DiskStorage::default().sync_directory(path).await?;
         self.synced_directories
             .borrow_mut()
             .push(path.to_path_buf());
@@ -180,13 +199,13 @@ impl DurableStorage for FaultyStorage {
     }
 
     async fn rename(&self, source: &Path, target: &Path) -> io::Result<()> {
-        DiskStorage.rename(source, target).await
+        DiskStorage::default().rename(source, target).await
     }
 
     async fn remove_file(&self, path: &Path) -> io::Result<()> {
         self.injected_fault(path)?;
         let bytes = std::fs::read(path);
-        DiskStorage.remove_file(path).await?;
+        DiskStorage::default().remove_file(path).await?;
         if let Ok(bytes) = bytes {
             self.volatile_unlinks
                 .borrow_mut()
@@ -196,19 +215,19 @@ impl DurableStorage for FaultyStorage {
     }
 
     async fn hard_link(&self, source: &Path, target: &Path) -> io::Result<()> {
-        DiskStorage.hard_link(source, target).await
+        DiskStorage::default().hard_link(source, target).await
     }
 
     async fn exists(&self, path: &Path) -> io::Result<bool> {
-        DiskStorage.exists(path).await
+        DiskStorage::default().exists(path).await
     }
 
     async fn entries(&self, path: &Path) -> io::Result<Vec<StorageEntry>> {
-        DiskStorage.entries(path).await
+        DiskStorage::default().entries(path).await
     }
 
     async fn remove_tree(&self, path: &Path) -> io::Result<()> {
-        DiskStorage.remove_tree(path).await
+        DiskStorage::default().remove_tree(path).await
     }
 }
 
@@ -226,7 +245,7 @@ struct BodyWrite {
 /// volume fill past its limit, and one charged too much refuses appends
 /// early.
 struct SampledFile {
-    file: File,
+    file: DataFile,
     path: PathBuf,
     file_steps: Rc<RefCell<Vec<(PathBuf, FileStep)>>>,
     body_writes: Option<Rc<RefCell<Vec<BodyWrite>>>>,
@@ -468,4 +487,21 @@ fn sized_prepare(op: u64, parent: u128, length: usize) -> Message<PrepareHeader>
     header.checksum_body = u128::from(checksum_body);
     header.checksum = header.identity_checksum();
     Message::try_from(buffer).unwrap()
+}
+
+fn roll_segment_prepare(op: u64, parent: u128) -> Message<PrepareHeader> {
+    let size = size_of::<PrepareHeader>();
+    Message::<PrepareHeader>::new(size).transmute_header(|_, header: &mut PrepareHeader| {
+        header.command = Command::Prepare;
+        header.operation = Operation::RollSegment;
+        header.group = 42;
+        header.op = op;
+        header.parent = parent;
+        header.client = 0;
+        header.request = op;
+        header.session = 1;
+        header.retry_capacity = 0;
+        header.size = u32::try_from(size).unwrap();
+        header.checksum = header.identity_checksum();
+    })
 }

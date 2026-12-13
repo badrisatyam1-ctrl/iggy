@@ -26,6 +26,7 @@ use iggy_common::{IggyError, IggyTimestamp};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::SegmentStorage;
+use server_common::disk_io::DiskIo;
 use std::time::Duration;
 use tracing::{debug, error, warn};
 
@@ -48,6 +49,7 @@ where
         let record = self.undisputed_segment_record(segment.start_offset)?;
         let (log_path, index_path) = storage.segment_and_index_paths();
         Some(crate::SegmentUpload {
+            disk_io: self.disk_io(),
             prefix: self.object_prefix()?,
             record,
             log_path: log_path?,
@@ -821,6 +823,7 @@ where
             .binary_search_by_key(&pending.scan_from, |segment| segment.start_offset)
             .ok()?;
         Some(crate::segment_chain::TieringJob::Hash {
+            disk_io: self.disk_io(),
             log_path: self.log.storages()[index].segment_and_index_paths().0?,
             append: chain.hash_from_disk(&segments[index], self.created_revision())?,
             digest,
@@ -1062,7 +1065,7 @@ where
             segment_size: self.effective_segment_size(),
             persisted: self.durability().is_persisted(),
             preallocate: self.effective_preallocate_segments(config),
-            segment_bodies: self.persistence.is_some(),
+            segment_bodies: self.persistence.is_some() || self.disk_io() == DiskIo::Direct,
             old_index: None,
             chain_append: None,
             retired: None,

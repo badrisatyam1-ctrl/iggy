@@ -69,4 +69,26 @@ pub struct DistributionPercentiles {
     /// 99th percentile.
     #[serde(serialize_with = "round_float")]
     pub p99_ms: f64,
+    /// 99.9th percentile, absent in older reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p999_ms: Option<f64>,
+    /// 99.99th percentile, absent in older reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p9999_ms: Option<f64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn older_reports_keep_unknown_tail_percentiles_absent() {
+        let legacy = serde_json::json!({
+            "p05_ms": 0.1, "p50_ms": 0.2, "p95_ms": 0.5, "p99_ms": 1.0,
+        });
+        let parsed: DistributionPercentiles = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(parsed.p999_ms, None);
+        assert_eq!(parsed.p9999_ms, None);
+        assert_eq!(serde_json::to_value(parsed).unwrap(), legacy);
+    }
 }

@@ -179,6 +179,7 @@ fn config() -> PartitionsConfig {
     PartitionsConfig {
         messages_required_to_save: 100,
         size_of_messages_required_to_save: IggyByteSize::from(DEFAULT_SEGMENT_SIZE),
+        disk_io: server_common::disk_io::DiskIo::Buffered,
         validate_checksum: true,
         segment_size: IggyByteSize::from(DEFAULT_SEGMENT_SIZE),
         preallocate_segments: false,

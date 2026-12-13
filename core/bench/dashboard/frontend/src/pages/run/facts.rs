@@ -284,6 +284,12 @@ pub fn field_value(field: WorkloadField, key: &WorkloadKey) -> FieldValue {
             size: options.max_bytes.map(u64::from),
             text: max_bytes_text(options.max_bytes),
         }),
+        WorkloadField::Offsets => poll.map_or_else(not_polled, |options| {
+            options.offsets.map_or_else(
+                || word("bench default"),
+                |offsets| word(&offsets.to_string()),
+            )
+        }),
         WorkloadField::WarmupTime => amount(
             key.client.warmup_time_us,
             duration_text(key.client.warmup_time_us),

@@ -109,6 +109,9 @@ where
             let quiet_until = partitions
                 .sent_report(namespace)
                 .and_then(|(partition, sent)| {
+                    if let Some(window) = partition.log.journal().inner.take_window_metrics() {
+                        self.metrics.record_poll_window(*namespace, &window);
+                    }
                     self.pace_placing_primary(*namespace, partition);
                     self.note_fresh_proofs(*namespace, partition);
                     self.stage_manifest_pass(*namespace, partition, manifest_now);
@@ -513,6 +516,7 @@ where
     /// partition that last reported as acting primary leaves its retraction
     /// to the next batch.
     pub(super) fn retract_removed_partition(&self, namespace: IggyNamespace) {
+        self.metrics.forget_poll_window(namespace);
         let Some((partition, sent)) = self.plane.partitions().sent_report(&namespace) else {
             return;
         };

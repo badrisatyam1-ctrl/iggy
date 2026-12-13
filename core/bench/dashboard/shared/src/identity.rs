@@ -140,6 +140,8 @@ pub enum WorkloadField {
     MinCount,
     /// `consumer.max_bytes`: `--max-bytes`.
     MaxBytes,
+    /// The consumer's start offset, access pattern and random seed.
+    Offsets,
     /// `client.warmup_time_us`: `--warmup-time`.
     WarmupTime,
     /// `client.high_level_api`: `--high-level-api`.
@@ -335,7 +337,7 @@ impl KindFamily {
 
 impl WorkloadField {
     /// Every field, in key order.
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 27] = [
         Self::Kind,
         Self::Transport,
         Self::MessageSize,
@@ -356,6 +358,7 @@ impl WorkloadField {
         Self::MaxWait,
         Self::MinCount,
         Self::MaxBytes,
+        Self::Offsets,
         Self::WarmupTime,
         Self::HighLevelApi,
         Self::ReuseStreams,
@@ -399,6 +402,7 @@ impl fmt::Display for WorkloadField {
             Self::MaxWait => "Consumer max wait",
             Self::MinCount => "Consumer min count",
             Self::MaxBytes => "Consumer max bytes",
+            Self::Offsets => "Consumer offsets",
             Self::WarmupTime => "Warm-up time",
             Self::HighLevelApi => "High-level API",
             Self::ReuseStreams => "Reuse streams",
@@ -510,7 +514,7 @@ fn topic_differences(
 fn poll_differences(
     consumer: Option<&BenchmarkConsumerOptions>,
     poll: Option<&BenchmarkConsumerOptions>,
-) -> [(WorkloadField, bool); 4] {
+) -> [(WorkloadField, bool); 5] {
     [
         (
             WorkloadField::ConsumerOffsetDurability,
@@ -529,6 +533,10 @@ fn poll_differences(
         (
             WorkloadField::MaxBytes,
             same_poll_option(consumer, poll, |options| &options.max_bytes),
+        ),
+        (
+            WorkloadField::Offsets,
+            same_poll_option(consumer, poll, |options| &options.offsets),
         ),
     ]
 }
@@ -588,7 +596,8 @@ mod tests {
     use super::*;
     use crate::test_fixtures::{CLUSTER_RUN, PHASE_1A_RUN, report};
     use bench_report::options::{
-        BenchmarkDurability, BenchmarkMaxTopicSize, BenchmarkMessageExpiry, BenchmarkTopicStorage,
+        BenchmarkDurability, BenchmarkMaxTopicSize, BenchmarkMessageExpiry, BenchmarkOffsets,
+        BenchmarkTopicStorage,
     };
 
     const COMMIT: &str = "71f29618b";
@@ -821,13 +830,19 @@ mod tests {
         let mut original = params(PHASE_1A_RUN);
         original.benchmark_kind = BenchmarkKind::PinnedProducerAndConsumer;
         original.options = Some(BenchmarkOptions::legacy(original.benchmark_kind));
-        let changes: [Change<BenchmarkConsumerOptions>; 4] = [
+        let changes: [Change<BenchmarkConsumerOptions>; 5] = [
             ("offset durability", |c| {
                 c.consumer_offset_durability = BenchmarkDurability::Persisted;
             }),
             ("max wait", |c| c.max_wait_us = 250_000),
             ("min count", |c| c.min_count = 10),
             ("max bytes", |c| c.max_bytes = Some(2_097_152)),
+            ("offsets", |c| {
+                c.offsets = Some(BenchmarkOffsets::Random {
+                    start_offset: 1,
+                    seed: 42,
+                });
+            }),
         ];
 
         for (name, change) in changes {
@@ -940,13 +955,16 @@ mod tests {
         let mut original = params(PHASE_1A_RUN);
         original.benchmark_kind = BenchmarkKind::PinnedProducerAndConsumer;
         original.options = Some(BenchmarkOptions::legacy(original.benchmark_kind));
-        let changes: [FieldChange<BenchmarkConsumerOptions>; 4] = [
+        let changes: [FieldChange<BenchmarkConsumerOptions>; 5] = [
             (WorkloadField::ConsumerOffsetDurability, |c| {
                 c.consumer_offset_durability = BenchmarkDurability::Persisted;
             }),
             (WorkloadField::MaxWait, |c| c.max_wait_us = 250_000),
             (WorkloadField::MinCount, |c| c.min_count = 10),
             (WorkloadField::MaxBytes, |c| c.max_bytes = Some(2_097_152)),
+            (WorkloadField::Offsets, |c| {
+                c.offsets = Some(BenchmarkOffsets::Sequential { start_offset: 1 });
+            }),
         ];
 
         for (field, change) in changes {
@@ -1011,6 +1029,7 @@ mod tests {
                 WorkloadField::MaxWait,
                 WorkloadField::MinCount,
                 WorkloadField::MaxBytes,
+                WorkloadField::Offsets,
             ]
         );
     }
