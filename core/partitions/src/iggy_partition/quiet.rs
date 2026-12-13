@@ -21,19 +21,17 @@
 //! partition does nothing, so the tick lets it sleep until its next timeout.
 //! The contract has two halves:
 //!
-//! - [`IggyPartition::quiet_until`] returns a tick only while every check
-//!   that the shard tick runs for a partition would find nothing to do,
-//!   on every tick before the returned one.
+//! - [`IggyPartition::quiet_until`] supplies the logical tick deadline. The
+//!   shard also checks the monotonic deadlines for replay, probes and lag.
+//!   Either clock can wake a partition.
 //! - Whatever ends that state reaches the partition through
 //!   [`crate::IggyPartitions`], whose accessors wake it. Work that a task
 //!   outside the pump finishes (the WAL writer, an I/O job, a transfer)
 //!   starts through such an accessor too, and the partition is not quiet
 //!   while that work is in flight.
 //!
-//! Every state that is not plainly idle counts as not quiet: a repair, a
-//! transfer, a view change, a held vote, pending I/O and every failure. The
-//! tick visits those partitions on every tick, so their retries and their
-//! counts of visits behave as they did when the tick visited everything.
+//! A repair, a transfer, a view change, a held vote or pending I/O keeps
+//! the partition awake. Their retries can count visits instead of time.
 
 use super::IggyPartition;
 use crate::GaugeShare;
@@ -51,8 +49,8 @@ where
     /// do here, `u64::MAX` when no timeout runs. `None` when the next tick
     /// can have work.
     ///
-    /// The shard adds the checks it owns: the tombstone and the placement
-    /// report.
+    /// The shard also checks the tombstone, the placement report and the
+    /// monotonic deadlines for replication and member lag.
     #[must_use]
     pub fn quiet_until(&self) -> Option<u64> {
         (self.consensus_is_settled()
@@ -87,8 +85,7 @@ where
         }
     }
 
-    /// Normal status with nothing to commit, replicate or persist of the
-    /// view, and no request that waits for a tick.
+    /// Normal status with no pending commit, view persist or queued request.
     fn consensus_is_settled(&self) -> bool {
         let consensus = &self.consensus;
         let commit = consensus.commit_max();
@@ -102,7 +99,6 @@ where
             && !consensus.needs_superblock_persist()
             && consensus.commit_min() == commit
             && consensus.sequencer().current_sequence() == commit
-            && consensus.replication_is_idle()
             && consensus.with_pipeline(|pipeline| pipeline.request_head().is_none())
     }
 

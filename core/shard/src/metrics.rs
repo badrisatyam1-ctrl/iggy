@@ -633,6 +633,8 @@ pub struct ShardMetrics {
     partitions_duplicate_builds_discarded_total: Counter,
     partitions_reconcile_repairs_total: Counter,
     partition_transfer_refusals_total: Counter,
+    partition_transfer_slot_deferrals: Counter,
+    partition_retention_removals: Counter,
     partition_applied_divergences_total: Counter,
     partition_chain_rebuilds_total: Counter,
     partition_chain_rebuild_refusals_total: Counter,
@@ -714,6 +716,7 @@ pub struct ShardMetrics {
     /// How late each consensus tick of the message pump ran after its timer
     /// was due: the time the shard's thread spent on other work first.
     pump_tick_lateness: Histogram,
+    pump_tick_duration: Histogram,
     /// Fresh objects this shard stored, the ones the store refused, and the
     /// bytes of the stored ones.
     fresh_uploads_total: Counter,
@@ -962,6 +965,8 @@ impl ShardMetrics {
             partitions_duplicate_builds_discarded_total: Counter::default(),
             partitions_reconcile_repairs_total: Counter::default(),
             partition_transfer_refusals_total: Counter::default(),
+            partition_transfer_slot_deferrals: Counter::default(),
+            partition_retention_removals: Counter::default(),
             partition_applied_divergences_total: Counter::default(),
             partition_chain_rebuilds_total: Counter::default(),
             partition_chain_rebuild_refusals_total: Counter::default(),
@@ -1041,6 +1046,7 @@ impl ShardMetrics {
             fetches: FetchMetrics::new(),
             readiness_push_to_fire: latency_histogram(),
             pump_tick_lateness: latency_histogram(),
+            pump_tick_duration: latency_histogram(),
             fresh_uploads_total: Counter::default(),
             fresh_upload_failures_total: Counter::default(),
             fresh_upload_bytes_total: Counter::default(),

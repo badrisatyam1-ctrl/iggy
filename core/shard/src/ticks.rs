@@ -46,7 +46,7 @@ use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use metadata::impls::metadata::PartitionPlacementView;
 use partitions::state_transfer::PrefixSeed;
-use partitions::{FatalCommit, IggyPartition, SentReport};
+use partitions::{FatalCommit, IggyPartition, SentReport, WakeAt};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use std::cell::Cell;
@@ -130,14 +130,14 @@ where
         self.check_sleeping_partitions();
     }
 
-    /// The tick before which no shard tick has work for `partition`, `None`
+    /// The deadlines before which no shard tick has work for `partition`, `None`
     /// when the next tick can have some.
     fn partition_quiet_until(
         &self,
         namespace: IggyNamespace,
         partition: &IggyPartition<B, SB>,
         sent: SentReport,
-    ) -> Option<u64> {
+    ) -> Option<WakeAt> {
         let partitions = self.plane.partitions();
         // The checkpoint deadline only moves later without an op, and an op
         // reaches the partition through an accessor that wakes it.
@@ -152,25 +152,25 @@ where
         if sent.queued || partitions.is_tombstoned(&namespace) {
             return None;
         }
-        // The in-sync nodes of the report then change with no frame.
-        if partition
-            .consensus()
-            .member_lag_pending(consensus::MEMBER_LAG_MAX)
-        {
-            return None;
-        }
+        let consensus = partition.consensus();
+        let micros = consensus.replication_deadline().min(
+            consensus
+                .member_lag_deadline(consensus::MEMBER_LAG_MAX)
+                .unwrap_or(u64::MAX),
+        );
         let (view, status, next) = self.next_report(namespace, partition, sent);
         if view.is_some() || status.is_some() || next != sent {
             return None;
         }
         // Only an acting primary reports counters, once per interval.
-        Some(if sent.primary {
+        let tick = if sent.primary {
             let interval =
                 u64::try_from(PARTITION_PLACEMENT_REPORT_INTERVAL_TICKS).unwrap_or(u64::MAX);
             quiet_until.min(sent.checked_at.saturating_add(interval))
         } else {
             quiet_until
-        })
+        };
+        Some(WakeAt { tick, micros })
     }
 
     /// Tests sleeping partitions for work that no wake-up announced. A debug
@@ -197,14 +197,19 @@ where
                 sleeper.partition,
                 sleeper.sent_report,
             );
-            if sleeper.gauge_share_current
-                && quiet_until.is_some_and(|quiet_until| quiet_until >= sleeper.wake_at)
+            // A monotonic deadline may expire while the check reads the report.
+            if self.bus.monotonic_micros() >= sleeper.wake_at.micros
+                || (sleeper.gauge_share_current
+                    && quiet_until.is_some_and(|deadline| {
+                        deadline.tick >= sleeper.wake_at.tick
+                            && deadline.micros >= sleeper.wake_at.micros
+                    }))
             {
                 continue;
             }
             debug_assert!(
                 false,
-                "partition {} sleeps until tick {} at tick {now} with work: quiet until \
+                "partition {} sleeps until {:?} at tick {now} with work: quiet until \
                  {quiet_until:?}, gauge share current: {}",
                 sleeper.namespace.inner(),
                 sleeper.wake_at,
@@ -217,7 +222,7 @@ where
                     target: "shard",
                     shard = self.id,
                     namespace_raw = sleeper.namespace.inner(),
-                    wake_at = sleeper.wake_at,
+                    wake_at = ?sleeper.wake_at,
                     ?quiet_until,
                     "a sleeping partition had work that no wake-up announced; waking it"
                 );
@@ -271,7 +276,7 @@ where
         // sweep cursor resumes by namespace order, so the snapshot is sorted.
         // Ahead of the snapshot, so a requested partition starts this tick.
         let _: usize = partitions.request_queued_checkpoints(PARTITION_WALKS_PER_TICK_MAX);
-        partitions.due_namespaces(self.ticks(), namespace_scratch);
+        partitions.due_namespaces(self.ticks(), self.bus.monotonic_micros(), namespace_scratch);
         namespace_scratch.sort_unstable();
         self.metrics
             .record_partition_tick_visits(namespace_scratch.len());
@@ -708,6 +713,7 @@ where
             .set_partitions_untrusted_log(pass.untrusted_logs);
         self.metrics
             .set_partitions_merge_deadlocked(pass.deadlocked_merges);
+        partitions.set_recovering_partitions(pass.storage_recovering);
         self.metrics
             .set_partitions_storage_recovering(pass.storage_recovering);
         if pass.warning_due
@@ -1501,6 +1507,9 @@ where
     /// its backoff: while it waits, every repair route stays closed, so a gap
     /// that opens meanwhile heals only through a transfer.
     async fn rearm_scheduled_transfer(&self, namespace: IggyNamespace) {
+        if self.shutting_down.get() {
+            return;
+        }
         let partitions = self.plane.partitions();
         let rearm_peer = {
             let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
@@ -1512,6 +1521,13 @@ where
             match partition.transfer_rearm.as_mut() {
                 Some(pending) if pending.after_ticks > 0 && !journal_recovered => {
                     pending.after_ticks -= 1;
+                    None
+                }
+                Some(_)
+                    if !journal_recovered
+                        && partitions
+                            .transfer_slots_full(crate::PARTITION_TRANSFERS_INFLIGHT_MAX) =>
+                {
                     None
                 }
                 Some(pending) => {
@@ -1529,7 +1545,8 @@ where
             let consensus = partition.consensus();
             match consensus.state_transfer_stage() {
                 StateTransferStage::Idle => consensus.begin_state_transfer_await(),
-                StateTransferStage::AwaitingTarget if consensus.is_learner() => {}
+                StateTransferStage::AwaitingTarget
+                    if consensus.is_learner() || partition.requires_state_transfer() => {}
                 StateTransferStage::AwaitingTarget
                 | StateTransferStage::Fetching
                 | StateTransferStage::Installing => return,

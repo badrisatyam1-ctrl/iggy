@@ -17,8 +17,9 @@
 
 use super::IggyPartition;
 use crate::PartitionsConfig;
-use crate::state_transfer::PartitionTransferSession;
+use crate::state_transfer::{PartitionTransferSession, PendingTransferRearm};
 use crate::types::RepairSession;
+use consensus::StateTransferStage;
 use iggy_binary_protocol::PrepareHeader;
 use iggy_common::{EncryptorKind, IggyByteSize, IggyError, TopicRuntimeOptions};
 use journal::partition_journal::SegmentBodies;
@@ -206,8 +207,27 @@ where
     /// ordinary rather than a stall. The budget bounds consecutive stalls within
     /// one attempt; `transfer_failures` and its backoff are what bound livelock
     /// across attempts.
-    pub const fn note_transfer_rearm_scheduled(&mut self) {
+    pub fn schedule_transfer_rearm(&mut self, peer: u8, after_ticks: u32) {
+        self.set_transfer(None);
+        // A missing materialization cannot heal from the live journal. Keep
+        // it fenced and retain the source instead of probing for a new view
+        // every time the local transfer slots fill up.
+        let stage = self.consensus.state_transfer_stage();
+        if self.requires_state_transfer() {
+            self.set_repair(None);
+            if stage == StateTransferStage::Installing {
+                self.consensus
+                    .set_state_transfer_stage(StateTransferStage::Idle);
+            }
+            if stage != StateTransferStage::AwaitingTarget {
+                self.consensus.begin_state_transfer_await();
+            }
+        } else if stage != StateTransferStage::Idle {
+            self.consensus
+                .set_state_transfer_stage(StateTransferStage::Idle);
+        }
         self.transfer_attempts = 0;
+        self.transfer_rearm = Some(PendingTransferRearm { peer, after_ticks });
     }
 
     /// Read-only view of the stall budget, for diagnostics. The counters

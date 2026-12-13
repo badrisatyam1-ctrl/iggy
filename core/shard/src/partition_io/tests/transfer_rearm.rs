@@ -18,6 +18,55 @@
 use super::*;
 
 #[compio::test]
+async fn given_a_voter_missing_its_data_when_slots_fill_should_retry_without_another_view_probe() {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    owner.set_repair_retry_ticks(1);
+    let namespace = IggyNamespace::new(0, 0, 3);
+    let mut backup = repairing_backup(&bus, namespace, 0, 0);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().to_str().unwrap();
+    backup.set_partition_dir(path.to_owned());
+    partitions::state_transfer::mark_materialization_missing(path, 0)
+        .await
+        .unwrap();
+    Box::pin(backup.open_persistence()).await.unwrap();
+    assert!(backup.requires_state_transfer());
+    backup.consensus().init();
+    let partitions = owner.plane.partitions();
+    partitions.insert(namespace, backup);
+    let cap = crate::PARTITION_TRANSFERS_INFLIGHT_MAX;
+    let slots: Vec<_> = (0..cap)
+        .map(|_| partitions.try_transfer_slot(cap).unwrap())
+        .collect();
+    let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+    owner
+        .arm_partition_transfer(partition, REPAIR_PRIMARY)
+        .await;
+    assert!(partition.transfer_rearm.is_some());
+    assert!(partition.consensus().is_transferring());
+    assert!(partition.repair().is_none());
+    assert_eq!(stall_rounds(&owner, namespace, 3).await, [(None, None); 3]);
+    let waiting = partitions.get_by_ns(&namespace).unwrap();
+    assert!(waiting.requires_state_transfer());
+    assert!(waiting.consensus().is_normal());
+    assert!(waiting.consensus().is_transferring());
+    assert_eq!(waiting.transfer_rearm.as_ref().unwrap().after_ticks, 0);
+    drop(slots);
+    assert_eq!(
+        stall_rounds(&owner, namespace, 1).await,
+        [(None, Some(REPAIR_PRIMARY))]
+    );
+    assert!(
+        partitions
+            .get_by_ns(&namespace)
+            .unwrap()
+            .transfer_rearm
+            .is_none()
+    );
+}
+
+#[compio::test]
 async fn given_a_learner_awaiting_a_target_after_a_refusal_when_its_retry_is_due_should_request_the_transfer_again()
  {
     let bus = Rc::new(IggyMessageBus::new(0));

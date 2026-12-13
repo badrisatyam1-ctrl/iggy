@@ -199,6 +199,27 @@ fn peers_taken_for_leaving(shard: &TestShard) -> u32 {
     }
 }
 
+#[test]
+fn given_a_sleeping_backup_when_counting_handoffs_should_leave_it_asleep() {
+    let (shard, _inbox) = owner();
+    let backup = IggyNamespace::new(1, 1, 0);
+    insert_partition(&shard, backup, 1);
+    insert_led_partition(&shard, IggyNamespace::new(1, 1, 1));
+    shard.begin_primary_handoff();
+    answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+    let partitions = shard.plane.partitions();
+    partitions.settle(
+        &backup,
+        Some(partitions::WakeAt {
+            tick: u64::MAX,
+            micros: u64::MAX,
+        }),
+    );
+    shard.tick_primary_handoff();
+    assert_eq!(partitions.primary_changes_in_flight(), 1);
+    assert_eq!(partitions.sleeper(0, 1).unwrap().namespace, backup);
+}
+
 /// A handoff is a view change through the partition I/O lane. It starts as
 /// many per tick as a failover casts votes, and it holds as many in flight as
 /// a failover holds view changes.
@@ -693,6 +714,47 @@ fn given_a_handoff_that_waits_for_its_drain_when_handing_off_should_keep_the_pas
         shard.primary_handoff_pending(),
         "the drain still needs this node"
     );
+}
+
+#[compio::test]
+async fn given_full_transfer_slots_when_placing_primaries_should_wait_for_capacity() {
+    let (shard, _inbox) = owner();
+    let namespace = IggyNamespace::new(1, 1, 0);
+    insert_led_partition(&shard, namespace);
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    let mut probe = probe_header(consensus, NONCE);
+    probe.kind = PrimaryRebalanceKind::PartitionProbe;
+    probe.replica = TARGET;
+    probe.namespace = namespace.inner();
+    probe.created_revision = shard
+        .plane
+        .partitions()
+        .get_by_ns(&namespace)
+        .unwrap()
+        .created_revision();
+    probe.partition_view = 0;
+    let cap = crate::PARTITION_TRANSFERS_INFLIGHT_MAX;
+    let slots: Vec<_> = (0..cap)
+        .map(|_| shard.plane.partitions().try_transfer_slot(cap).unwrap())
+        .collect();
+    shard.tick_primary_rebalance().await;
+    assert!(!shard.primary_rebalance.borrow().eligible[0]);
+    shard.on_local_rebalance(LocalRebalance::Probe(probe)).await;
+    assert_eq!(shard.bus.sent.borrow().last().unwrap().1.ready, 0);
+    shard
+        .on_local_rebalance(LocalRebalance::Capture(probe))
+        .await;
+    assert_eq!(shard.bus.sent.borrow().last().unwrap().1.ready, 1);
+    let partitions = shard.plane.partitions();
+    partitions.set_recovering_partitions(cap);
+    drop(slots);
+    shard.on_local_rebalance(LocalRebalance::Probe(probe)).await;
+    assert_eq!(shard.bus.sent.borrow().last().unwrap().1.ready, 0);
+    partitions.set_recovering_partitions(0);
+    shard.tick_primary_rebalance().await;
+    assert!(shard.primary_rebalance.borrow().eligible[0]);
+    shard.on_local_rebalance(LocalRebalance::Probe(probe)).await;
+    assert_eq!(shard.bus.sent.borrow().last().unwrap().1.ready, 1);
 }
 
 /// A node that leaves takes no primary. The coordinator counts itself out, a

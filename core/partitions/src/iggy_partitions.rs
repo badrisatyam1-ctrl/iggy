@@ -48,7 +48,7 @@ use std::ops::RangeInclusive;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Waker;
 use tracing::{error, info, warn};
 
@@ -107,7 +107,7 @@ where
     slots: UnsafeCell<Vec<Option<Slot<B, SB>>>>,
     /// Vacant slots, reused last freed first.
     free_slots: RefCell<Vec<LocalIdx>>,
-    /// The tick of `tick_clock` at which the shard tick next visits each
+    /// The deadlines at which the shard tick next visits each
     /// slot, by `LocalIdx`: [`WAKE_NOW`] for a slot that the next tick
     /// visits, [`WAKE_NEVER`] for a vacant one. Dense and apart from the
     /// slots, because every tick scans it whole.
@@ -116,7 +116,7 @@ where
     /// a tick for a partition with nothing to do before it. Every accessor
     /// that hands out a partition wakes its slot, so no path that reaches a
     /// partition through this table can leave it asleep with new work.
-    wake_at: RefCell<Vec<Cell<u64>>>,
+    wake_at: RefCell<Vec<Cell<WakeAt>>>,
     /// Sum of the [`GaugeShare`] of every slot.
     gauge_sums: Cell<GaugeShare>,
     /// Slot of each namespace. Never iterated, so its per-process hash order
@@ -188,6 +188,7 @@ where
     /// Receiving-side transfer sessions alive on this shard. Each holds a
     /// [`TransferSlot`] on this count.
     transfers_inflight: Rc<Cell<usize>>,
+    recovering_partitions: Cell<usize>,
     transfer_space: Option<Arc<crate::FreeSpaceReserve>>,
     transfer_slots: Option<Arc<AtomicUsize>>,
     /// The consensus timers of every partition here run on this clock.
@@ -234,16 +235,29 @@ where
     pub partition: &'a IggyPartition<B, SB>,
     /// What the shard last reported of it, as the slot holds it.
     pub sent_report: SentReport,
-    /// The tick at which the shard tick next visits it.
-    pub wake_at: u64,
+    /// The first of these deadlines makes the partition due.
+    pub wake_at: WakeAt,
     /// Whether its recorded [`GaugeShare`] equals its levels now.
     pub gauge_share_current: bool,
 }
 
+/// VSR timers count logical ticks. Replication and member lag use the bus
+/// clock, which can run ahead when a tick takes longer than its interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WakeAt {
+    /// Deadline on the shard's VSR clock.
+    pub tick: u64,
+    /// Deadline on the monotonic bus clock.
+    pub micros: u64,
+}
+
 /// A slot that the next shard tick visits.
-const WAKE_NOW: u64 = 0;
+const WAKE_NOW: WakeAt = WakeAt { tick: 0, micros: 0 };
 /// A vacant slot. No tick reaches it.
-const WAKE_NEVER: u64 = u64::MAX;
+const WAKE_NEVER: WakeAt = WakeAt {
+    tick: u64::MAX,
+    micros: u64::MAX,
+};
 
 /// Checkpoints that the queue keeps requested or running on one shard. Each
 /// partition has its own WAL writer, so this caps the WAL rewrites and their
@@ -387,6 +401,14 @@ impl LoopbackReady {
     }
 }
 
+impl<B: MessageBus, SB> Drop for IggyPartitions<B, SB> {
+    fn drop(&mut self) {
+        if let Some(node) = &self.transfer_space {
+            node.update_recovering(self.recovering_partitions.get(), 0);
+        }
+    }
+}
+
 impl<B, SB> IggyPartitions<B, SB>
 where
     B: MessageBus,
@@ -432,6 +454,7 @@ where
             reload_order: RefCell::default(),
             reload_queued: RefCell::default(),
             transfers_inflight: Rc::default(),
+            recovering_partitions: Cell::default(),
             transfer_space: None,
             transfer_slots: None,
             tick_clock: TickClock::default(),
@@ -464,6 +487,13 @@ where
     /// `None` charges nothing to the node.
     #[must_use]
     pub fn with_transfer_space(mut self, reserve: Option<Arc<crate::FreeSpaceReserve>>) -> Self {
+        let recovering = self.recovering_partitions.get();
+        if let Some(node) = &self.transfer_space {
+            node.update_recovering(recovering, 0);
+        }
+        if let Some(node) = &reserve {
+            node.update_recovering(0, recovering);
+        }
         self.transfer_space = reserve;
         self
     }
@@ -526,6 +556,41 @@ where
     #[must_use]
     pub fn transfers_inflight(&self) -> usize {
         self.transfers_inflight.get()
+    }
+
+    /// Publish this shard's share once per persistence pass. Transfers give
+    /// up their slots between retries even when the backlog is large.
+    pub fn set_recovering_partitions(&self, count: usize) {
+        let previous = self.recovering_partitions.replace(count);
+        if previous != count
+            && let Some(node) = &self.transfer_space
+        {
+            node.update_recovering(previous, count);
+        }
+    }
+
+    /// A snapshot for placement only. Recovery must still be able to take slots.
+    #[must_use]
+    pub fn recovery_at_capacity(&self, cap: usize) -> bool {
+        self.transfer_slots_full(cap)
+            || self.transfer_space.as_ref().map_or_else(
+                || self.recovering_partitions.get(),
+                |node| node.recovering_partitions(),
+            ) >= cap
+    }
+
+    /// Only `try_transfer_slot` reserves capacity.
+    #[must_use]
+    pub fn transfer_slots_full(&self, cap: usize) -> bool {
+        self.transfers_inflight() >= cap
+            || self
+                .transfer_space
+                .as_ref()
+                .is_some_and(|node| node.transfers_inflight() >= cap)
+            || self
+                .transfer_slots
+                .as_ref()
+                .is_some_and(|free| free.load(Ordering::Relaxed) == 0)
     }
 
     /// A transfer slot on this shard's count, with no limit and no node
@@ -1711,14 +1776,13 @@ where
         }
     }
 
-    /// Appends the namespaces that the shard tick at `now` visits, in slot
-    /// order, tombstoned ones too: every slot that is awake or whose wake
-    /// tick came.
-    pub fn due_namespaces(&self, now: u64, due: &mut Vec<IggyNamespace>) {
+    /// Appends awake and due slots in slot order, tombstoned ones too.
+    pub fn due_namespaces(&self, tick: u64, micros: u64, due: &mut Vec<IggyNamespace>) {
         let wake_ticks = self.wake_at.borrow();
         let slots = self.slots();
         for (index, wake_at) in wake_ticks.iter().enumerate() {
-            if wake_at.get() <= now
+            let deadline = wake_at.get();
+            if (deadline.tick <= tick || deadline.micros <= micros)
                 && let Some(slot) = &slots[index]
             {
                 due.push(slot.namespace);
@@ -1727,13 +1791,12 @@ where
     }
 
     /// The last step of a shard tick for a partition that the tick visited.
-    /// `quiet_until` is the tick before which no tick has work for it, when
-    /// it has such a tick: the partition then sleeps until that tick or
-    /// until an accessor hands it out. Any other partition stays awake.
+    /// A quiet partition sleeps until either deadline or an accessor wakes it.
+    /// Any other partition stays awake.
     ///
     /// The gauge share is read here, in the step that decides the sleep, so
     /// a sleeping partition always holds its current share.
-    pub fn settle(&self, namespace: &IggyNamespace, quiet_until: Option<u64>) {
+    pub fn settle(&self, namespace: &IggyNamespace, quiet_until: Option<WakeAt>) {
         let Some(local_idx) = self.local_idx(namespace) else {
             return;
         };
@@ -1759,7 +1822,14 @@ where
     pub fn sleeper(&self, index: usize, now: u64) -> Option<Sleeper<'_, B, SB>> {
         let wake_at = self.wake_at.borrow().get(index)?.get();
         let slot = self.slots().get(index)?.as_ref()?;
-        (wake_at > now).then(|| Sleeper {
+        (wake_at.tick > now
+            && wake_at.micros
+                > slot
+                    .partition()
+                    .consensus()
+                    .message_bus()
+                    .monotonic_micros())
+        .then(|| Sleeper {
             namespace: slot.namespace,
             partition: slot.partition(),
             sent_report: slot.sent_report.get(),
@@ -1771,9 +1841,28 @@ where
     /// The partition of `namespace` for a read that changes nothing, such as
     /// the oracle of a simulation. Unlike [`Self::get_by_ns`] it does NOT
     /// wake the partition, so an observer cannot hide a missed wake-up.
-    #[cfg(any(test, feature = "simulator"))]
     pub fn peek_by_ns(&self, namespace: &IggyNamespace) -> Option<&IggyPartition<B, SB>> {
         self.find(*namespace)
+    }
+
+    /// Handoff admission counts both deferred transfers and elections. Neither
+    /// can sleep, so the count can skip the cold partition objects.
+    #[must_use]
+    pub fn primary_changes_in_flight(&self) -> usize {
+        let slots = self.slots();
+        self.wake_at
+            .borrow()
+            .iter()
+            .enumerate()
+            .filter(|(_, deadline)| deadline.get() == WAKE_NOW)
+            .filter_map(|(index, _)| slots[index].as_ref())
+            .filter(|slot| {
+                let partition = slot.partition();
+                (partition.primary_transfer_pending()
+                    || partition.consensus().view_change_in_flight())
+                    && !self.is_tombstoned(&slot.namespace)
+            })
+            .count()
     }
 
     /// A live partition, without a wake. Only for a read, or for a change

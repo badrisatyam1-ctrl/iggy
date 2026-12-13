@@ -524,7 +524,7 @@ where
     /// a per-session counter bounded nothing and a permanent failure cycled
     /// abandon -> repair -> refusal -> re-arm at zero forever. Reset by
     /// [`Self::note_transfer_progress`] and by
-    /// [`Self::note_transfer_rearm_scheduled`]; livelock across attempts is
+    /// [`Self::schedule_transfer_rearm`]. Livelock across attempts is
     /// bounded by [`Self::transfer_failures`] and its exponential backoff.
     transfer_attempts: u32,
     /// Repair stall rounds without progress in [`Self::repair_charged_view`],

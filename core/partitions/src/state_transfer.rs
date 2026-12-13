@@ -2043,6 +2043,8 @@ pub struct PlannedOffsetWrite {
 
 pub(crate) struct PendingInstall {
     transfer_slot: Option<TransferSlot>,
+    queued_at_micros: u64,
+    last_progress_micros: u64,
     commit_op: u64,
     cleared_journal_head: u64,
     peer: u8,
@@ -2087,6 +2089,7 @@ struct TransferredChain {
     remote: Vec<SegmentRecord>,
 }
 
+#[derive(Debug)]
 enum InstallPhase {
     StageOffsets(usize),
     Drain,
@@ -2118,6 +2121,7 @@ enum InstallPhase {
     Done,
 }
 
+#[derive(Debug)]
 enum InstallFilePhase {
     StageOffsets(usize),
     Backup,

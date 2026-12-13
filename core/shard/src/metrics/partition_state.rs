@@ -95,6 +95,14 @@ impl ShardMetrics {
         let _: u64 = self.partition_transfer_refusals_total.inc();
     }
 
+    pub(crate) fn record_transfer_slot_deferral(&self) {
+        let _: u64 = self.partition_transfer_slot_deferrals.inc();
+    }
+
+    pub(crate) fn record_retention_removal(&self) {
+        let _: u64 = self.partition_retention_removals.inc();
+    }
+
     /// Bumped when a view this replica adopts contradicts a partition op it
     /// already applied, and the partition is set aside for a resync.
     ///

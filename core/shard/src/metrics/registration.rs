@@ -68,6 +68,11 @@ impl ShardMetrics {
             "how late each consensus tick of the message pump ran after its timer was due",
             self.pump_tick_lateness.clone(),
         );
+        registry.register(
+            "pump_tick_duration_seconds",
+            "time spent running a consensus tick before rearming the pump timer",
+            self.pump_tick_duration.clone(),
+        );
         self.register_remote_reads(registry);
         self.register_object_store(registry);
         self.register_geo_manifests(registry);
@@ -153,6 +158,16 @@ impl ShardMetrics {
             "partition_transfer_refusals",
             "partition state transfers refused by the serving peer",
             self.partition_transfer_refusals_total.clone(),
+        );
+        registry.register(
+            "partition_transfer_slot_deferrals",
+            "partition transfer requests deferred for lack of receiver capacity",
+            self.partition_transfer_slot_deferrals.clone(),
+        );
+        registry.register(
+            "partition_retention_removals",
+            "successful local segment removals by partition retention",
+            self.partition_retention_removals.clone(),
         );
         registry.register(
             "partition_applied_divergences",

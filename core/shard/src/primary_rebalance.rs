@@ -840,6 +840,16 @@ where
             && !self.is_leaving()
     }
 
+    /// A recovered partition can answer before the node has any spare
+    /// transfer capacity. Keep elections independent of voluntary placement.
+    fn accepts_primary_placement(&self) -> bool {
+        !self.is_leaving()
+            && !self
+                .plane
+                .partitions()
+                .recovery_at_capacity(crate::PARTITION_TRANSFERS_INFLIGHT_MAX)
+    }
+
     /// Takes the sender of `vote` for a node that leaves, if it is the primary
     /// of the group and its vote gives the group to this node.
     ///
@@ -1152,7 +1162,7 @@ where
         for (replica, node) in (0..).zip(members.nodes()) {
             let index = usize::from(replica);
             let ready = if replica == consensus.replica() {
-                !self.is_leaving()
+                self.accepts_primary_placement()
             } else {
                 state.peers[index]
                     .ready_at
@@ -1714,8 +1724,11 @@ where
             | PrimaryRebalanceKind::SourceReply
             | PrimaryRebalanceKind::PrimaryTransfer => PrimaryRebalanceKind::PartitionReply,
         };
-        reply.ready =
-            u8::from(header.kind == PrimaryRebalanceKind::MetadataProbe && self.metadata_ready());
+        reply.ready = u8::from(
+            header.kind == PrimaryRebalanceKind::MetadataProbe
+                && self.metadata_ready()
+                && self.accepts_primary_placement(),
+        );
         reply.tiered_storage_ready = u8::from(
             header.kind == PrimaryRebalanceKind::MetadataProbe
                 && self
@@ -1915,13 +1928,13 @@ where
                 let namespace = IggyNamespace::from_raw(header.namespace);
                 let partition = self.plane.partitions().get_by_ns(&namespace);
                 header.ready = u8::from(partition.is_some_and(|partition| {
-                    !self.is_leaving()
-                        && self.rebalance_incarnation_current(namespace, header.created_revision)
+                    self.rebalance_incarnation_current(namespace, header.created_revision)
                         && if capture {
-                            partition_history_ready(partition, &header)
+                            !self.is_leaving()
+                                && partition_history_ready(partition, &header)
                                 && partition.consensus().is_primary()
                         } else {
-                            partition_ready(partition, &header)
+                            self.accepts_primary_placement() && partition_ready(partition, &header)
                         }
                 }));
                 if let Some(partition) = partition {
@@ -2020,7 +2033,7 @@ where
         // status timeout. So the wait for each handoff has its own deadline.
         handed_off.retain(|(namespace, wait_until)| {
             now < *wait_until
-                && partitions.get_by_ns(namespace).is_some_and(|partition| {
+                && partitions.peek_by_ns(namespace).is_some_and(|partition| {
                     let consensus = partition.consensus();
                     // A view change whose next primary went away cannot end
                     // before the status timeout.
@@ -2031,30 +2044,22 @@ where
                                 .replica_is_up(consensus.primary_node(consensus.view())))
                 })
         });
-        // Every view change of the shard that still runs loads the I/O lane,
-        // whoever started it.
-        let mut inflight = partitions
-            .namespaces()
-            .filter_map(|namespace| partitions.get_by_ns(namespace))
-            .filter(|partition| {
-                partition.primary_transfer_pending()
-                    || partition.consensus().view_change_in_flight()
-            })
-            .count();
         // Only a member that answered since the pass began, out of storage recovery, takes a handoff.
         let heard = |namespace: &IggyNamespace| answered.get(namespace).copied().unwrap_or(0);
-        let waiting = remaining.iter().any(|namespace| {
-            partitions.get_by_ns(namespace).is_some_and(|partition| {
-                let consensus = partition.consensus();
-                ticks
-                    < began_at
-                        .saturating_add(heartbeat_answer_ticks(consensus.heartbeat_schedule()))
-                    && self.handoff_candidates(consensus, *leaving) & !heard(namespace) != 0
-            })
-        });
+        let waiting = given.iter().all(|count| *count == 0)
+            && remaining.iter().any(|namespace| {
+                partitions.peek_by_ns(namespace).is_some_and(|partition| {
+                    let consensus = partition.consensus();
+                    ticks
+                        < began_at
+                            .saturating_add(heartbeat_answer_ticks(consensus.heartbeat_schedule()))
+                        && self.handoff_candidates(consensus, *leaving) & !heard(namespace) != 0
+                })
+            });
         if waiting {
             return;
         }
+        let mut inflight = partitions.primary_changes_in_flight();
         let mut started = 0usize;
         while let Some(&namespace) = remaining.last() {
             if started == crate::PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX
@@ -2063,7 +2068,7 @@ where
                 return;
             }
             let _: Option<IggyNamespace> = remaining.pop();
-            let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
+            let Some(partition) = partitions.peek_by_ns(&namespace) else {
                 continue;
             };
             let consensus = partition.consensus();
@@ -2080,7 +2085,8 @@ where
                 expires_at,
             };
             if self.rebalance_incarnation_current(namespace, request.created_revision)
-                && partition.defer_primary_transfer(request)
+                && let Some(owner) = partitions.get_mut_by_ns(&namespace)
+                && owner.defer_primary_transfer(request)
             {
                 given[usize::from(target)] += 1;
                 started += 1;

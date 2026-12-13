@@ -205,7 +205,7 @@ pub use iggy_partition::{
     BatchRetirement, CheckpointDelays, CheckpointTrigger, HeldRetention, HoldEffect, IggyPartition,
     LinkHoldCap, LocalEnvelope, RetirementDebtStatus, SegmentRemoval, copy_has_prior_life,
 };
-pub use iggy_partitions::{GaugeShare, IggyPartitions, SentReport, Sleeper};
+pub use iggy_partitions::{GaugeShare, IggyPartitions, SentReport, Sleeper, WakeAt};
 pub(crate) use io::PartitionIoVerdict;
 pub use io::{
     CapturedPartitionIo, MaterializationIoJob, MaterializationIoResult, PARTITION_IO_DRAIN_TIMEOUT,
