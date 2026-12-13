@@ -11634,6 +11634,7 @@ dependencies = [
  "fs2",
  "iggy",
  "iggy_binary_protocol",
+ "iggy_common",
  "reqwest 0.13.5",
  "rustix 1.1.6",
  "semver",

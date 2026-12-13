@@ -242,9 +242,13 @@ A successful command exits with 0. A command failure returns 1, argument errors 
 | --- | --- |
 | `assess --target <path>` | Runs the target with `--build-identity`, compares it and every running build with the compiled catalog, and explains every route to the target and what blocks it. It leaves server processes alone. It can create the journal, claim ownership and record the assessment digest. |
 | `roll --target <path>` | Restarts one node at a time when the catalog qualifies a rolling step between the two builds. Before each stop the server must assess the stop as safe, and the next node waits until the restarted one rejoined. |
-| `status`, `resume`, `cancel` | Print the open plan, continue it after its recovery choice was taken, or cancel it where that is still legal. |
+| `restart --target <path> --backup <dir> --rehearsal <dir>` | Stops every slot, backs up every data directory and each `--object-store` root at one recovery point, rehearses the target on isolated copies, preflights every disk with the target, records the selection, starts every slot on the target and verifies the build, the wire revision and the `--canary` partitions. |
+| `stage --source <dir> --into <dir>` | Copies a stopped tree byte for byte into a new generation directory with a manifest. A format conversion is refused because no qualified converter exists. |
+| `select` | Reconciles every slot's selector with the journal. With `--check --slot N --executable <path>` it only answers whether a service manager may start that executable now. |
+| `restore --backup <dir>` | Stops every slot, returns all of them to one coordinated backup and starts the build that wrote it. It reports the cutoff and every write after it that is discarded. |
+| `status`, `resume`, `cancel` | Print the open plan, continue it after its recovery choice was taken, or cancel it where that is still legal. `restart` takes `--resume` and `--cancel` for its own plan. |
 
-Every step is written to the journal before it runs, so a crash of the supervisor resumes at the same step or stops with the recovery choice it needs. The catalog qualifies rolling only between processes of the same build, and coordinated restart for each adjacent revision from 14 on. Run the same build on every node unless the catalog qualifies the pair.
+Every step is written to the journal before it runs, so a crash of the supervisor resumes at the same step or stops with the recovery choice it needs. A target that predates `--build-identity` is named with `--target-release <server version>/<wire revision>`. The catalog qualifies rolling only between processes of the same build, and coordinated restart for each adjacent revision from 14 on. Run the same build on every node unless the catalog qualifies the pair.
 
 ## Check the cutover
 
