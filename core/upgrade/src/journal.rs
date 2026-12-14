@@ -46,10 +46,17 @@ const DIGEST_BYTES: usize = 32;
 const FRAME_HEADER_BYTES: usize = LENGTH_BYTES + DIGEST_BYTES;
 
 /// What a plan record carries: the immutable inputs of one plan kind.
-pub trait PlanPayload: Serialize + DeserializeOwned + Clone + PartialEq + Eq + fmt::Debug {}
+pub trait PlanPayload: Serialize + DeserializeOwned + Clone + PartialEq + Eq + fmt::Debug {
+    /// Whether this plan retires a previously verified migration.
+    fn retires_migration(&self) -> bool {
+        false
+    }
+}
 
-impl<T> PlanPayload for T where T: Serialize + DeserializeOwned + Clone + PartialEq + Eq + fmt::Debug
-{}
+impl PlanPayload for crate::rolling::RollingPlan {}
+impl PlanPayload for crate::restart::CoordinatedPlan {}
+#[cfg(test)]
+impl PlanPayload for String {}
 
 /// The term of the executor that owns the journal. Every open raises it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -147,8 +154,10 @@ pub enum JournalEntry<P> {
         /// The digest.
         digest: Digest,
     },
-    #[doc(hidden)]
+    /// The digest of this deployment's migration reservation.
     MigrationGuard(Digest),
+    /// Matching reservation released by a verified destination.
+    MigrationReleased(Digest),
     /// The intent of a migration step, written and synchronized before its effect.
     MigrationIntended(MigrationIntent),
     /// The observed result of the outstanding migration step.
@@ -407,9 +416,12 @@ pub struct JournalState<P> {
     /// The digest of the newest recorded operator assessment.
     #[serde(default)]
     pub assessment: Option<Digest>,
-    #[doc(hidden)]
+    /// The digest of the local migration pointer, retained to reject stale replacements.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub migration_guard: Option<Digest>,
+    /// A verified destination may operate without the source journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration_release: Option<Digest>,
 }
 
 /// One plan and its steps.
@@ -899,6 +911,7 @@ impl<P: PlanPayload> JournalState<P> {
             selection: None,
             assessment: None,
             migration_guard: None,
+            migration_release: None,
         }
     }
 
@@ -1047,6 +1060,14 @@ impl<P: PlanPayload> JournalState<P> {
             }
             JournalEntry::MigrationGuard(digest) => {
                 self.migration_guard = Some(*digest);
+                self.migration_release = None;
+                Ok(())
+            }
+            JournalEntry::MigrationReleased(digest) => {
+                if self.migration_guard != Some(*digest) {
+                    return Err(MigrationRefusal.into());
+                }
+                self.migration_release = Some(*digest);
                 Ok(())
             }
             JournalEntry::MigrationIntended(intent) => self
@@ -1355,6 +1376,11 @@ impl<P: PlanPayload> PlanState<P> {
         }
         if self.cancel_requested && intent.effect.is_disruptive() {
             return Err(Conflict::DispatchAfterCancel);
+        }
+        if matches!(intent.effect, crate::migrate::MigrationEffect::Retire)
+            != self.plan.retires_migration()
+        {
+            return Err(MigrationRefusal.into());
         }
         intent.effect.admit(&self.migration)?;
         self.migration.push(MigrationStepState {
