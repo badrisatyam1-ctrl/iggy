@@ -194,6 +194,10 @@ Revisions 16 and 17 refuse each other's replica links. Finish membership changes
 
 To roll back, stop all replicas and restore those copies together before you start revision 16. You lose writes after the backup.
 
+## Restart from client protocol 0.12.5 to 0.12.6
+
+Server 0.10.1-edge.5 and 0.10.1-edge.6 use replica wire revision 17. They advertise different maximum client protocols. Replica handshakes include that maximum, so the two builds refuse each other as peers. Pause clients, stop all replicas, back up the stopped set and run storage preflight on every disk. Restart the entire cluster on the new build and check quorum and partition availability before resuming clients. Existing clients can keep using the commands supported by their negotiated version.
+
 ## Plan and run upgrades with iggy-upgrade
 
 `iggy-upgrade` is a supervisor for the processes and volumes of one deployment on one host. It starts and stops `iggy-server` itself, so disable every service manager restart policy of those processes first. It reads a TOML deployment file that lists the control journal directory, the cluster user and the source of its password, and for every slot the node id, executable, data directory, configuration, environment, log file, TCP address and HTTP URL. The journal directory must lie outside every data directory. Passwords come from an environment variable or a file and never appear in output.
