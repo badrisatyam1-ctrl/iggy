@@ -268,6 +268,9 @@ class IggyErrorCodeTest {
         "15054, CLUSTER_ACTIVATION_LEVEL_MISMATCH",
         "15055, CLUSTER_ACTIVATION_CANCELLATION_CLOSED",
         "15056, CLUSTER_STORE_AUTHORITY_UNKNOWN",
+        "15057, CLUSTER_MIGRATED",
+        "15058, CLUSTER_IMPORT_CLOSED",
+        "15059, CLUSTER_MIGRATION_PRODUCER_STATE",
     })
     void fromCodeReturnsExpectedIggyErrorCodeWhenCodeIsValid(int code, IggyErrorCode expected) {
         var iggyErrorCode = IggyErrorCode.fromCode(code);

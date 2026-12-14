@@ -3322,6 +3322,37 @@ func (e ClusterStoreAuthorityUnknown) Is(target error) bool {
 	return ok
 }
 
+type ClusterMigrated struct{}
+
+func (e ClusterMigrated) Error() string {
+	return "this cluster completed a migration. Connect to the destination cluster"
+}
+func (e ClusterMigrated) Code() Code { return 15057 }
+func (e ClusterMigrated) Is(target error) bool {
+	_, ok := target.(ClusterMigrated)
+	return ok
+}
+
+type ClusterImportClosed struct{}
+
+func (e ClusterImportClosed) Error() string { return "this cluster is closed for import" }
+func (e ClusterImportClosed) Code() Code    { return 15058 }
+func (e ClusterImportClosed) Is(target error) bool {
+	_, ok := target.(ClusterImportClosed)
+	return ok
+}
+
+type ClusterMigrationProducerState struct{}
+
+func (e ClusterMigrationProducerState) Error() string {
+	return "migration cannot preserve this cluster's idempotent producer state"
+}
+func (e ClusterMigrationProducerState) Code() Code { return 15059 }
+func (e ClusterMigrationProducerState) Is(target error) bool {
+	_, ok := target.(ClusterMigrationProducerState)
+	return ok
+}
+
 var (
 	ErrError                                      = Error{}
 	ErrInvalidConfiguration                       = InvalidConfiguration{}
@@ -3623,6 +3654,9 @@ var (
 	ErrClusterActivationLevelMismatch             = ClusterActivationLevelMismatch{}
 	ErrClusterActivationCancellationClosed        = ClusterActivationCancellationClosed{}
 	ErrClusterStoreAuthorityUnknown               = ClusterStoreAuthorityUnknown{}
+	ErrClusterMigrated                            = ClusterMigrated{}
+	ErrClusterImportClosed                        = ClusterImportClosed{}
+	ErrClusterMigrationProducerState              = ClusterMigrationProducerState{}
 )
 
 type Code uint32
@@ -3928,6 +3962,9 @@ const (
 	ClusterActivationLevelMismatchCode             Code = 15054
 	ClusterActivationCancellationClosedCode        Code = 15055
 	ClusterStoreAuthorityUnknownCode               Code = 15056
+	ClusterMigratedCode                            Code = 15057
+	ClusterImportClosedCode                        Code = 15058
+	ClusterMigrationProducerStateCode              Code = 15059
 )
 
 func (c Code) String() string {
@@ -4532,6 +4569,12 @@ func (c Code) String() string {
 		return "ClusterActivationCancellationClosed"
 	case ClusterStoreAuthorityUnknownCode:
 		return "ClusterStoreAuthorityUnknown"
+	case ClusterMigratedCode:
+		return "ClusterMigrated"
+	case ClusterImportClosedCode:
+		return "ClusterImportClosed"
+	case ClusterMigrationProducerStateCode:
+		return "ClusterMigrationProducerState"
 	default:
 		return "Unknown error code"
 	}
@@ -5139,6 +5182,12 @@ func FromCode(code Code) IggyError {
 		return ErrClusterActivationCancellationClosed
 	case ClusterStoreAuthorityUnknownCode:
 		return ErrClusterStoreAuthorityUnknown
+	case ClusterMigratedCode:
+		return ErrClusterMigrated
+	case ClusterImportClosedCode:
+		return ErrClusterImportClosed
+	case ClusterMigrationProducerStateCode:
+		return ErrClusterMigrationProducerState
 	default:
 		return ErrError
 	}
